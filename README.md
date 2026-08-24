@@ -22,7 +22,7 @@ single-file fallbacks.
 
 ## Configuration
 
-Settings are loaded from `ms0:/seplugins/vshbgm.ini`. A default file is created
+Settings are loaded from `ms0:/seplugins/vshbgm/vshbgm.ini`. A default file is created
 automatically if it does not exist:
 
 ```ini

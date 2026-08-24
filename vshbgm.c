@@ -37,7 +37,7 @@ typedef struct {
 
 #define PLAYLIST_MAX_TRACKS 64
 #define PLAYLIST_PATH_MAX 256
-#define CONFIG_PATH "ms0:/seplugins/vshbgm.ini"
+#define CONFIG_PATH "ms0:/seplugins/vshbgm/vshbgm.ini"
 
 typedef struct {
   char tracks[PLAYLIST_MAX_TRACKS][PLAYLIST_PATH_MAX];
