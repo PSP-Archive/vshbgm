@@ -1,4 +1,4 @@
-# vshbgm
+# vshbgm-mod
 plays a looping tune on the vsh
 
 ## Music files
