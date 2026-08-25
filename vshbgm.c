@@ -25,7 +25,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-PSP_MODULE_INFO("vshbgm", 0x1000, 1, 0);
+PSP_MODULE_INFO("vshbgm-mod", 0x1000, 1, 0);
 PSP_MAIN_THREAD_ATTR(0);
 
 typedef struct {

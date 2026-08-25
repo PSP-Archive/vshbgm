@@ -1,4 +1,4 @@
-TARGET = vshbgm
+TARGET = vshbgm-mod
 OBJS = vshbgm.o utils/utils.o external/systemctrl_stubs.o
 
 USE_KERNEL_LIBC = 1
