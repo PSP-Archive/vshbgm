@@ -16,6 +16,7 @@
 #include "utils.h"
 #include <pspaudio.h>
 #include <pspaudiocodec.h>
+#include <pspctrl.h>
 #include <pspkernel.h>
 #include <psprtc.h>
 #include <pspsdk.h>
@@ -57,6 +58,9 @@ static volatile u32 l_tim = 0;
 static Playlist playlist;
 static Config config;
 static u32 random_state = 0;
+static int playback_enabled = 1;
+static int stop_hotkey_down = 0;
+static int start_hotkey_down = 0;
 
 static int (*_glen)(int);
 static int (*_acd)(unsigned long *, int);
@@ -536,6 +540,26 @@ static int OpenNextTrack(Playlist *playlist, DecodeData *mp3) {
   return -1;
 }
 
+static void CheckPlaybackHotkeys(void) {
+  SceCtrlData pad;
+  u32 stop_buttons = PSP_CTRL_LTRIGGER | PSP_CTRL_RTRIGGER | PSP_CTRL_CIRCLE;
+  u32 start_buttons = PSP_CTRL_LTRIGGER | PSP_CTRL_RTRIGGER | PSP_CTRL_CROSS;
+
+  if (sceCtrlPeekBufferPositive(&pad, 1) <= 0)
+    return;
+
+  int stop_pressed = (pad.Buttons & stop_buttons) == stop_buttons;
+  int start_pressed = (pad.Buttons & start_buttons) == start_buttons;
+
+  if (stop_pressed && !stop_hotkey_down)
+    playback_enabled = 0;
+  else if (start_pressed && !start_hotkey_down)
+    playback_enabled = 1;
+
+  stop_hotkey_down = stop_pressed;
+  start_hotkey_down = start_pressed;
+}
+
 static int vshbgm_thread(SceSize args, void *argp) {
   DecodeData mp3;
   int mp3_open = 0;
@@ -576,6 +600,7 @@ restart:;
 
   while (!stop) {
     sceKernelDelayThread(10000);
+    CheckPlaybackHotkeys();
 
     if (check_counter++ >= 3) {
       check_counter = 0;
@@ -604,6 +629,11 @@ restart:;
     }
 
     if (actv) {
+      sceKernelDelayThread(100000);
+      continue;
+    }
+
+    if (!playback_enabled) {
       sceKernelDelayThread(100000);
       continue;
     }

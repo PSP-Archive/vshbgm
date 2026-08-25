@@ -36,6 +36,14 @@ shuffle = 0
 or `off` to play tracks in their listed order. The configuration is reloaded
 when the plugin starts and after the PSP resumes from suspend.
 
+## Playback hotkeys
+
+- Hold `L + R` and press `Circle` to stop playback.
+- Hold `L + R` and press `Cross (X)` to start playback.
+
+Hotkeys are edge-triggered, so holding a combination does not repeatedly change
+the playback state.
+
 ```c
 /*
  * vshbgm - system menu music, anyon?
