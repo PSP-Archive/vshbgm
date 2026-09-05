@@ -38,7 +38,15 @@ typedef struct {
 
 #define PLAYLIST_MAX_TRACKS 64
 #define PLAYLIST_PATH_MAX 256
+#define BGM_DIRECTORY "ms0:/seplugins/vshbgm/"
 #define CONFIG_PATH "ms0:/seplugins/vshbgm/vshbgm.ini"
+#define GAMEBOOT_TIMEOUT_US 3000000
+
+enum PlaybackMode {
+  PLAYBACK_IDLE,
+  PLAYBACK_STARTUP,
+  PLAYBACK_GAMEBOOT
+};
 
 typedef struct {
   char tracks[PLAYLIST_MAX_TRACKS][PLAYLIST_PATH_MAX];
@@ -49,6 +57,9 @@ typedef struct {
 typedef struct {
   int volume;
   int shuffle;
+  char startup_sound[PLAYLIST_PATH_MAX];
+  char idle_playlist[PLAYLIST_PATH_MAX];
+  char gameboot_sound[PLAYLIST_PATH_MAX];
 } Config;
 
 static SceUID bgm_thid = -1;
@@ -61,9 +72,17 @@ static u32 random_state = 0;
 static int playback_enabled = 1;
 static int stop_hotkey_down = 0;
 static int start_hotkey_down = 0;
+static int startup_played = 0;
+static volatile int game_launch_requested = 0;
+static volatile int game_launch_complete = 1;
+static volatile int game_launch_hook_active = 0;
 
 static int (*_glen)(int);
 static int (*_acd)(unsigned long *, int);
+static int (*_loadexec_ms2)(const char *, void *);
+static int (*_loadexec_disc)(const char *, void *);
+static int (*_vsh_loadexec_ms2)(const char *, void *);
+static int (*_vsh_loadexec_disc)(const char *, void *);
 static unsigned long *our_buf = NULL;
 
 void *bgm_memory_alloc(u32 size) {
@@ -354,11 +373,31 @@ static int ParseBoolean(const char *value, int *result) {
   return -1;
 }
 
+static void SetConfigPath(char *destination, const char *value) {
+  int written = 0;
+  int i;
+
+  destination[0] = '\0';
+  if (!value[0])
+    return;
+
+  if (!strstr(value, ":/") && !strstr(value, ":\\")) {
+    for (i = 0; BGM_DIRECTORY[i] && written < PLAYLIST_PATH_MAX - 1; i++)
+      destination[written++] = BGM_DIRECTORY[i];
+  }
+  for (i = 0; value[i] && written < PLAYLIST_PATH_MAX - 1; i++)
+    destination[written++] = value[i] == '\\' ? '/' : value[i];
+  destination[written] = '\0';
+}
+
 static void WriteDefaultConfig(void) {
   static const char defaults[] =
       "[vshbgm]\n"
       "volume = 50\n"
-      "shuffle = 0\n";
+      "shuffle = 0\n"
+      "startup_sound = startup.mp3\n"
+      "idle_playlist = bgm.m3u\n"
+      "gameboot_sound = gameboot.mp3\n";
   SceUID fd = sceIoOpen(CONFIG_PATH,
                         PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
   if (fd >= 0) {
@@ -368,9 +407,12 @@ static void WriteDefaultConfig(void) {
 }
 
 static void LoadConfig(Config *settings) {
-  char line[128];
+  char line[PLAYLIST_PATH_MAX + 32];
   settings->volume = 50;
   settings->shuffle = 0;
+  SetConfigPath(settings->startup_sound, "startup.mp3");
+  SetConfigPath(settings->idle_playlist, "bgm.m3u");
+  SetConfigPath(settings->gameboot_sound, "gameboot.mp3");
 
   SceUID fd = sceIoOpen(CONFIG_PATH, PSP_O_RDONLY, 0777);
   if (fd < 0) {
@@ -400,6 +442,12 @@ static void LoadConfig(Config *settings) {
         settings->volume = volume;
     } else if (StringEqualsIgnoreCase(key, "shuffle")) {
       ParseBoolean(value, &settings->shuffle);
+    } else if (StringEqualsIgnoreCase(key, "startup_sound")) {
+      SetConfigPath(settings->startup_sound, value);
+    } else if (StringEqualsIgnoreCase(key, "idle_playlist")) {
+      SetConfigPath(settings->idle_playlist, value);
+    } else if (StringEqualsIgnoreCase(key, "gameboot_sound")) {
+      SetConfigPath(settings->gameboot_sound, value);
     }
   }
 
@@ -515,7 +563,8 @@ static void LoadPreferredPlaylist(Playlist *playlist) {
   playlist->count = 0;
   playlist->next = 0;
 
-  if (LoadPlaylist("ms0:/seplugins/vshbgm/bgm.m3u", playlist) == 0) {
+  if (config.idle_playlist[0] &&
+      LoadPlaylist(config.idle_playlist, playlist) == 0) {
     if (config.shuffle)
       ShufflePlaylist(playlist);
     return;
@@ -538,6 +587,103 @@ static int OpenNextTrack(Playlist *playlist, DecodeData *mp3) {
   if (MP3_Init("ms0:/bgm.mp3", mp3) == 0)
     return 0;
   return -1;
+}
+
+static int RequestGameLaunchCue(void) {
+  u32 started;
+
+  if (game_launch_hook_active || stop || !playback_enabled ||
+      !config.gameboot_sound[0])
+    return 0;
+
+  game_launch_hook_active = 1;
+  game_launch_complete = 0;
+  game_launch_requested = 1;
+  started = sceKernelGetSystemTimeLow();
+
+  while (!game_launch_complete && !stop &&
+         sceKernelGetSystemTimeLow() - started < GAMEBOOT_TIMEOUT_US)
+    sceKernelDelayThread(10000);
+
+  game_launch_requested = 0;
+  game_launch_complete = 1;
+  return 1;
+}
+
+static int LoadExecMs2Patched(const char *file, void *param) {
+  int owns_hook = RequestGameLaunchCue();
+  int result = _loadexec_ms2(file, param);
+  if (owns_hook)
+    game_launch_hook_active = 0;
+  return result;
+}
+
+static int LoadExecDiscPatched(const char *file, void *param) {
+  int owns_hook = RequestGameLaunchCue();
+  int result = _loadexec_disc(file, param);
+  if (owns_hook)
+    game_launch_hook_active = 0;
+  return result;
+}
+
+static int VshLoadExecMs2Patched(const char *file, void *param) {
+  int owns_hook = RequestGameLaunchCue();
+  int result = _vsh_loadexec_ms2(file, param);
+  if (owns_hook)
+    game_launch_hook_active = 0;
+  return result;
+}
+
+static int VshLoadExecDiscPatched(const char *file, void *param) {
+  int owns_hook = RequestGameLaunchCue();
+  int result = _vsh_loadexec_disc(file, param);
+  if (owns_hook)
+    game_launch_hook_active = 0;
+  return result;
+}
+
+static void HookGameLaunch(void) {
+  u32 function;
+
+  if (!_vsh_loadexec_ms2) {
+    function =
+        bgm_find_func("sceVshBridge_Driver", "sceVshBridge", 0x97FB006F);
+    if (function) {
+      _vsh_loadexec_ms2 = (void *)function;
+      sctrlHENPatchSyscall((void *)function, VshLoadExecMs2Patched);
+    }
+  }
+
+  if (!_vsh_loadexec_disc) {
+    function =
+        bgm_find_func("sceVshBridge_Driver", "sceVshBridge", 0xF4873F4D);
+    if (function && (void *)function != (void *)_vsh_loadexec_ms2) {
+      _vsh_loadexec_disc = (void *)function;
+      sctrlHENPatchSyscall((void *)function, VshLoadExecDiscPatched);
+    }
+  }
+
+  if (!_loadexec_ms2) {
+    function = bgm_find_func("sceLoadExec", "LoadExecForKernel", 0x28D0D249);
+    if (!function)
+      function =
+          bgm_find_func("sceLoadExec", "LoadExecForKernel", 0xD940C83C);
+    if (function) {
+      _loadexec_ms2 = (void *)function;
+      sctrlHENPatchSyscall((void *)function, LoadExecMs2Patched);
+    }
+  }
+
+  if (!_loadexec_disc) {
+    function = bgm_find_func("sceLoadExec", "LoadExecForKernel", 0xD8320A28);
+    if (function && (void *)function != (void *)_loadexec_ms2) {
+      _loadexec_disc = (void *)function;
+      sctrlHENPatchSyscall((void *)function, LoadExecDiscPatched);
+    }
+  }
+
+  sceKernelDcacheWritebackAll();
+  sceKernelIcacheClearAll();
 }
 
 static void CheckPlaybackHotkeys(void) {
@@ -564,6 +710,8 @@ static int vshbgm_thread(SceSize args, void *argp) {
   DecodeData mp3;
   int mp3_open = 0;
   int max_vol = 0;
+  int mode = PLAYBACK_IDLE;
+  u32 retry_time = 0;
   while (!sceKernelFindModuleByName("sceVshCommonUtil_Module"))
     sceKernelDelayThread(100000);
   while (!sceKernelFindModuleByName("scePaf_Module"))
@@ -578,15 +726,9 @@ static int vshbgm_thread(SceSize args, void *argp) {
 
 restart:;
   LoadConfig(&config);
+  HookGameLaunch();
   LoadPreferredPlaylist(&playlist);
   max_vol = (0x8000 * config.volume) / 100;
-  while (!stop && OpenNextTrack(&playlist, &mp3) < 0) {
-    sceKernelDelayThread(2000000);
-    LoadPreferredPlaylist(&playlist);
-  }
-  if (stop)
-    return 0;
-  mp3_open = 1;
 
   while (chan < 0 || chan > 7) {
     chan = sceAudioChReserve(PSP_AUDIO_NEXT_CHANNEL, 1152,
@@ -597,6 +739,18 @@ restart:;
   r_flg = 0;
   int in_media = 0;
   int check_counter = 0;
+
+  mode = PLAYBACK_IDLE;
+  if (!startup_played) {
+    startup_played = 1;
+    if (config.startup_sound[0] && MP3_Init(config.startup_sound, &mp3) == 0) {
+      mp3_open = 1;
+      mode = PLAYBACK_STARTUP;
+    }
+  }
+  if (!mp3_open && OpenNextTrack(&playlist, &mp3) == 0)
+    mp3_open = 1;
+  retry_time = sceKernelGetSystemTimeLow();
 
   while (!stop) {
     sceKernelDelayThread(10000);
@@ -621,14 +775,34 @@ restart:;
       }
     }
     if (r_flg) {
-      MP3_End(&mp3);
+      if (mp3_open)
+        MP3_End(&mp3);
       mp3_open = 0;
+      game_launch_requested = 0;
+      game_launch_complete = 1;
       r_flg = 0;
       sceKernelDelayThread(2000000);
       goto restart;
     }
 
-    if (actv) {
+    if (game_launch_requested) {
+      if (mp3_open)
+        MP3_End(&mp3);
+      mp3_open = 0;
+      game_launch_requested = 0;
+      mode = PLAYBACK_GAMEBOOT;
+
+      if (playback_enabled && config.gameboot_sound[0] &&
+          MP3_Init(config.gameboot_sound, &mp3) == 0) {
+        mp3_open = 1;
+      } else {
+        game_launch_complete = 1;
+        mode = PLAYBACK_IDLE;
+        retry_time = sceKernelGetSystemTimeLow();
+      }
+    }
+
+    if (actv && mode != PLAYBACK_GAMEBOOT) {
       sceKernelDelayThread(100000);
       continue;
     }
@@ -638,28 +812,35 @@ restart:;
       continue;
     }
 
-    int res = MP3_Decode(&mp3);
-    if (res < 0) {
-      MP3_End(&mp3);
-      mp3_open = 0;
-      sceKernelDelayThread(2000000);
-      while (!stop && OpenNextTrack(&playlist, &mp3) < 0) {
-        sceKernelDelayThread(2000000);
-        LoadPreferredPlaylist(&playlist);
+    if (!mp3_open) {
+      if (mode == PLAYBACK_GAMEBOOT) {
+        game_launch_complete = 1;
+        mode = PLAYBACK_IDLE;
       }
-      if (!stop)
-        mp3_open = 1;
+      if (sceKernelGetSystemTimeLow() - retry_time >= 2000000) {
+        LoadPreferredPlaylist(&playlist);
+        if (OpenNextTrack(&playlist, &mp3) == 0)
+          mp3_open = 1;
+        retry_time = sceKernelGetSystemTimeLow();
+      }
+      sceKernelDelayThread(100000);
       continue;
     }
-    if (res == 1) {
+
+    int res = MP3_Decode(&mp3);
+    if (res != 0) {
+      int finished_mode = mode;
       MP3_End(&mp3);
       mp3_open = 0;
-      while (!stop && OpenNextTrack(&playlist, &mp3) < 0) {
-        sceKernelDelayThread(2000000);
-        LoadPreferredPlaylist(&playlist);
-      }
-      if (!stop)
+
+      if (finished_mode == PLAYBACK_GAMEBOOT)
+        game_launch_complete = 1;
+      mode = PLAYBACK_IDLE;
+
+      if (finished_mode != PLAYBACK_GAMEBOOT &&
+          OpenNextTrack(&playlist, &mp3) == 0)
         mp3_open = 1;
+      retry_time = sceKernelGetSystemTimeLow();
       continue;
     }
     sceAudioOutputBlocking(chan, max_vol, mp3.o_buf[mp3.o_num]);
@@ -679,6 +860,8 @@ int module_start(SceSize args, void *argp) {
 
 int module_stop(SceSize args, void *argp) {
   stop = 1;
+  game_launch_requested = 0;
+  game_launch_complete = 1;
   sceKernelDelayThread(100000);
   if (chan >= 0) {
     sceAudioChRelease(chan);
@@ -688,6 +871,26 @@ int module_stop(SceSize args, void *argp) {
     sctrlHENPatchSyscall((void *)_acd, (void *)_acd);
     _acd = NULL;
   }
+  if (_loadexec_ms2) {
+    sctrlHENPatchSyscall((void *)_loadexec_ms2, (void *)_loadexec_ms2);
+    _loadexec_ms2 = NULL;
+  }
+  if (_loadexec_disc) {
+    sctrlHENPatchSyscall((void *)_loadexec_disc, (void *)_loadexec_disc);
+    _loadexec_disc = NULL;
+  }
+  if (_vsh_loadexec_ms2) {
+    sctrlHENPatchSyscall((void *)_vsh_loadexec_ms2,
+                         (void *)_vsh_loadexec_ms2);
+    _vsh_loadexec_ms2 = NULL;
+  }
+  if (_vsh_loadexec_disc) {
+    sctrlHENPatchSyscall((void *)_vsh_loadexec_disc,
+                         (void *)_vsh_loadexec_disc);
+    _vsh_loadexec_disc = NULL;
+  }
+  sceKernelDcacheWritebackAll();
+  sceKernelIcacheClearAll();
   if (bgm_thid >= 0) {
     sceKernelWaitThreadEnd(bgm_thid, NULL);
     sceKernelDeleteThread(bgm_thid);
